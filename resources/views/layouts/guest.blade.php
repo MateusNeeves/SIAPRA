@@ -26,7 +26,7 @@
     <body class="font-sans text-gray-900 antialiased">
         <div class="min-h-screen flex flex-col items-center justify-center px-4 py-6 sm:py-8 bg-gray-100">
             <div>
-                <img class="w-32 h-auto [@media(max-height:700px)]:w-24" src="{{ asset('images/logo-crcn-ne-vertical-principal.png') }}" alt="Logo" width="924" height="1016">
+                <img src="{{ asset('images/logo-crcn-ne-vertical-principal.png') }}" alt="Logo" width="150" height="165">
             </div>
             <div class="w-full max-w-md flex flex-col items-center mt-6">
                 <h1 class="text-center leading-none" style="font-family: 'Roboto Condensed', sans-serif; font-size: 4rem; color: #f3523b; font-weight: 1000">
