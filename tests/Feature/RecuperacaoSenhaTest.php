@@ -8,9 +8,17 @@ use App\Http\Middleware\DesativarRememberMe;
 use App\Http\Middleware\RestringirSessaoTemporaria;
 use App\Mail\SenhaTemporaria;
 use App\Models\User;
+use App\Services\CodigoRecuperacao;
 use App\Services\LimitesRecuperacao;
 use App\Services\RecuperacaoSenhaService;
 use Illuminate\Auth\EloquentUserProvider;
+use Illuminate\Database\QueryException;
+use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Mail\Events\MessageSending;
+use Illuminate\Support\Facades\Event;
+use Symfony\Component\Mailer\Exception\TransportException;
+use Symfony\Component\Mailer\SentMessage;
+use Symfony\Component\Mailer\Transport\AbstractTransport;
 use Illuminate\Auth\Middleware\Authenticate;
 use Illuminate\Auth\SessionGuard;
 use Illuminate\Contracts\Http\Kernel;
@@ -811,5 +819,297 @@ class RecuperacaoSenhaTest extends TestCase
         });
         $this->withCookie($name, $value)->get('/recovery-test-normal')->assertRedirect(route('login'));
         $this->assertTrue($seen);
+    }
+
+    // ---- Resultado estruturado, observabilidade e diagnóstico local ----
+
+    /** Service whose transport check is bypassed, for doubles of the real mailer. */
+    private function serviceWithoutTransportCheck(): RecuperacaoSenhaService
+    {
+        return new class extends RecuperacaoSenhaService
+        {
+            public function assertTransport(): void {}
+        };
+    }
+
+    /** Real MailManager whose default mailer throws a Symfony transport exception. */
+    private function failingTransport(string $message = 'SMTP refused', int $code = 535): void
+    {
+        $manager = new MailManager($this->app);
+        $manager->extend('falha', fn () => new class($message, $code) extends AbstractTransport
+        {
+            public function __construct(private string $text, private int $smtpCode)
+            {
+                parent::__construct();
+            }
+
+            protected function doSend(SentMessage $message): void
+            {
+                throw new TransportException($this->text, $this->smtpCode);
+            }
+
+            public function __toString(): string
+            {
+                return 'falha://';
+            }
+        });
+        config(['mail.mailers.falha' => ['transport' => 'falha'], 'mail.default' => 'falha']);
+        Mail::swap($manager);
+    }
+
+    private function captureLogs(): \ArrayObject
+    {
+        $records = new \ArrayObject;
+        Event::listen(MessageLogged::class, fn (MessageLogged $e) => $records->append(
+            ['level' => $e->level, 'message' => $e->message, 'context' => $e->context]));
+
+        return $records;
+    }
+
+    private function auditActions(): array
+    {
+        return DB::table('logs')->orderBy('id')->pluck('descricao')->all();
+    }
+
+    public function test_result_codes_distinguish_existing_scenarios(): void
+    {
+        $this->assertSame(CodigoRecuperacao::MAIL_ACCEPTED, $this->service->issue('Pessoa'));
+        $this->assertSame(CodigoRecuperacao::USER_NOT_FOUND, $this->service->issue('missing'));
+        $this->assertSame(CodigoRecuperacao::USER_NOT_FOUND, $this->service->issue('pessoa'));
+        $cases = [[null, CodigoRecuperacao::EMAIL_NOT_CONFIGURED], ['', CodigoRecuperacao::EMAIL_NOT_CONFIGURED],
+            ['invalid', CodigoRecuperacao::INVALID_EMAIL], ['admin@admin.com', CodigoRecuperacao::EMAIL_BLOCKED]];
+        foreach ($cases as [$email, $expected]) {
+            $this->user->forceFill(['email' => $email, 'temp_password' => null, 'temp_password_expires_at' => null])->save();
+            $this->assertSame($expected, $this->service->issue('Pessoa'));
+            $this->assertNull($this->user->fresh()->temp_password);
+        }
+        Mail::assertSentCount(1);
+    }
+
+    public function test_insecure_transport_reports_transport_unavailable(): void
+    {
+        Mail::swap(new MailManager($this->app));
+        config(['mail.default' => 'log']);
+        $this->assertSame(CodigoRecuperacao::TRANSPORT_UNAVAILABLE, $this->service->issue('Pessoa'));
+        $this->assertNull($this->user->fresh()->temp_password);
+        $this->assertSame([], $this->auditActions());
+    }
+
+    public function test_missing_recovery_columns_report_persistence_failure_without_side_effects(): void
+    {
+        // Reproduces the restored database: migration 2026_11_08_000001 not applied.
+        (require base_path('database/migrations/2026_11_08_000001_add_temporary_password_to_users.php'))->down();
+        $logs = $this->captureLogs();
+        $this->assertSame(CodigoRecuperacao::PERSISTENCE_FAILED, $this->service->issue('Pessoa', 'corr-schema'));
+        Mail::assertNothingSent();
+        $this->assertSame([], $this->auditActions());
+        $this->assertTrue(Hash::check('definitiva123', DB::table('users')->value('password')));
+        $failure = collect($logs)->firstWhere('message', 'recovery.failed');
+        $this->assertSame('error', $failure['level']);
+        $this->assertSame(['recovery_id' => 'corr-schema', 'user_id' => $this->user->id, 'code' => 'PERSISTENCE_FAILED',
+            'stage' => 'persist', 'exception_class' => QueryException::class, 'sqlstate' => '42703',
+            'previous_exception_class' => \PDOException::class], $failure['context']);
+    }
+
+    public function test_audit_failure_rolls_back_emission(): void
+    {
+        $service = new class extends RecuperacaoSenhaService
+        {
+            public function audit(User $user, string $action): void
+            {
+                throw new \RuntimeException('audit unavailable');
+            }
+        };
+        $this->assertSame(CodigoRecuperacao::AUDIT_FAILED, $service->issue('Pessoa'));
+        $this->assertNull($this->user->fresh()->temp_password);
+        $this->assertNull($this->user->fresh()->temp_password_expires_at);
+        Mail::assertNothingSent();
+    }
+
+    public function test_transport_exception_reports_mail_failure_and_compensates(): void
+    {
+        $this->failingTransport();
+        $logs = $this->captureLogs();
+        $result = $this->serviceWithoutTransportCheck()->issue('Pessoa', 'corr-mail');
+        $this->assertSame(CodigoRecuperacao::MAIL_FAILED, $result);
+        $fresh = $this->user->fresh();
+        $this->assertNull($fresh->temp_password);
+        $this->assertNull($fresh->temp_password_expires_at);
+        $this->assertTrue(Hash::check('definitiva123', $fresh->password));
+        $this->assertSame(['Recuperação emitida', 'Recuperação: falha de envio'], $this->auditActions());
+        $failure = collect($logs)->firstWhere('message', 'recovery.failed');
+        $this->assertSame('MAIL_FAILED', $failure['context']['code']);
+        $this->assertSame('mail', $failure['context']['stage']);
+        $this->assertSame(TransportException::class, $failure['context']['exception_class']);
+        $this->assertSame(535, $failure['context']['transport_code']);
+        $this->assertNotNull(collect($logs)->firstWhere('message', 'recovery.compensated'));
+        $this->assertNull(collect($logs)->firstWhere('message', 'recovery.mail.accepted'));
+        // Conventional login still works after the failed attempt.
+        $this->post('/login', ['username' => 'Pessoa', 'password' => 'definitiva123'])->assertRedirect();
+        $this->assertAuthenticatedAs($this->user);
+    }
+
+    public function test_message_not_handed_to_transport_is_not_accepted(): void
+    {
+        Mail::swap(new MailManager($this->app));
+        config(['mail.default' => 'array']);
+        Event::listen(MessageSending::class, fn () => false);
+        $this->assertSame(CodigoRecuperacao::MAIL_FAILED, $this->serviceWithoutTransportCheck()->issue('Pessoa'));
+        $this->assertNull($this->user->fresh()->temp_password);
+    }
+
+    public function test_real_mailer_acceptance_is_reported_with_message_id(): void
+    {
+        Mail::swap(new MailManager($this->app));
+        config(['mail.default' => 'array']);
+        $logs = $this->captureLogs();
+        $this->assertSame(CodigoRecuperacao::MAIL_ACCEPTED, $this->serviceWithoutTransportCheck()->issue('Pessoa'));
+        $this->assertNotNull($this->user->fresh()->temp_password);
+        $accepted = collect($logs)->firstWhere('message', 'recovery.mail.accepted');
+        $this->assertNotEmpty($accepted['context']['message_id']);
+        $this->assertSame(1, Mail::mailer('array')->getSymfonyTransport()->messages()->count());
+    }
+
+    public function test_failed_send_preserves_previous_valid_recovery(): void
+    {
+        $plain = $this->issue();
+        $previous = $this->user->temp_password;
+        $marker = $this->service->marker($this->user);
+        $this->failingTransport();
+        $this->assertSame(CodigoRecuperacao::MAIL_FAILED, $this->serviceWithoutTransportCheck()->issue('Pessoa'));
+        $fresh = $this->user->fresh();
+        $this->assertSame($previous, $fresh->temp_password);
+        $this->assertTrue(Hash::check($plain, $fresh->temp_password));
+        $this->assertTrue($this->service->valid($fresh, $marker));
+        $this->assertEqualsWithDelta($this->user->temp_password_expires_at->timestamp, $fresh->temp_password_expires_at->timestamp, 1);
+    }
+
+    public function test_failed_send_does_not_restore_expired_previous_recovery(): void
+    {
+        $this->issue();
+        $this->user->forceFill(['temp_password_expires_at' => now()->subMinute()])->save();
+        $this->failingTransport();
+        $this->serviceWithoutTransportCheck()->issue('Pessoa');
+        $this->assertNull($this->user->fresh()->temp_password);
+    }
+
+    public function test_concurrent_failures_never_restore_an_unsent_credential(): void
+    {
+        $this->issue();
+        $sent = $this->user->temp_password;
+        $expires = $this->user->temp_password_expires_at;
+        [$a, $b] = [Hash::make('unsent-a'), Hash::make('unsent-b')];
+        // A committed $a (previous: $sent), then B committed $b (previous: $a); both sends fail.
+        DB::table('users')->where('id', $this->user->id)->update(['temp_password' => $b]);
+        $this->service->compensate($this->user->id, $a, $sent, $expires); // A first: no-op, marks $a unsent
+        $this->assertSame($b, $this->user->fresh()->temp_password);
+        $this->service->compensate($this->user->id, $b, $a, $expires);
+        $this->assertNull($this->user->fresh()->temp_password);
+        // Reverse order: B restores $a, then A's compensation restores the sent one.
+        Cache::flush();
+        DB::table('users')->where('id', $this->user->id)->update(['temp_password' => $b]);
+        $this->service->compensate($this->user->id, $b, $a, $expires);
+        $this->assertSame($a, $this->user->fresh()->temp_password);
+        $this->service->compensate($this->user->id, $a, $sent, $expires);
+        $this->assertSame($sent, $this->user->fresh()->temp_password);
+    }
+
+    public function test_logs_and_diagnostics_never_expose_secrets(): void
+    {
+        // Outside APP_ENV=testing Laravel enforces CSRF; it is not under test here.
+        $this->withoutMiddleware(ValidateCsrfToken::class);
+        $logs = $this->captureLogs();
+        $plain = $this->issue();
+        $hash = $this->user->temp_password;
+        $this->failingTransport('535 auth failed for smtp-user:smtp-secret pessoa@example.org', 535);
+        $this->serviceWithoutTransportCheck()->issue('Pessoa');
+        $this->app->instance(RecuperacaoSenhaService::class, $this->serviceWithoutTransportCheck());
+        $this->app['env'] = 'local';
+        config(['recuperacao.debug' => true]);
+        $this->post('/esqueci-senha', ['username' => 'Pessoa'])->assertSessionHas('recuperacao_diagnostico.codigo', 'MAIL_FAILED');
+        $this->assertNotEmpty($logs);
+        $dump = json_encode($logs->getArrayCopy(), JSON_UNESCAPED_UNICODE)
+            .json_encode(session('recuperacao_diagnostico'), JSON_UNESCAPED_UNICODE)
+            .$this->get('/esqueci-senha')->assertSee('Código: MAIL_FAILED')->getContent();
+        foreach ([$plain, $hash, 'pessoa@example.org', 'smtp-secret', 'smtp-user', 'definitiva123',
+            $this->user->fresh()->password, config('app.key'), 'Stack trace', '#0 '] as $secret) {
+            $this->assertStringNotContainsString($secret, $dump);
+        }
+        $this->assertStringContainsString('p***@example.org', $dump);
+    }
+
+    public function test_diagnostics_disabled_by_default_even_locally(): void
+    {
+        // Outside APP_ENV=testing Laravel enforces CSRF; it is not under test here.
+        $this->withoutMiddleware(ValidateCsrfToken::class);
+        $this->app['env'] = 'local';
+        $this->assertFalse(config('recuperacao.debug'));
+        $this->post('/esqueci-senha', ['username' => 'missing'])
+            ->assertSessionHas('status', RecuperacaoSenhaController::MESSAGE)
+            ->assertSessionMissing('recuperacao_diagnostico');
+    }
+
+    public function test_diagnostics_enabled_locally_show_code_and_correlation(): void
+    {
+        // Outside APP_ENV=testing Laravel enforces CSRF; it is not under test here.
+        $this->withoutMiddleware(ValidateCsrfToken::class);
+        $this->app['env'] = 'local';
+        config(['recuperacao.debug' => true, 'recuperacao.login_limit' => 1, 'mail.default' => 'array']);
+        // Outside APP_ENV=testing Mail::fake is not trusted: use the real array mailer.
+        Mail::swap(new MailManager($this->app));
+        $this->app->instance(RecuperacaoSenhaService::class, $this->serviceWithoutTransportCheck());
+        $expected = ['missing' => 'USER_NOT_FOUND', 'Pessoa' => 'MAIL_ACCEPTED'];
+        foreach ($expected as $username => $code) {
+            $response = $this->from('/esqueci-senha')->post('/esqueci-senha', ['username' => $username]);
+            $response->assertRedirect('/esqueci-senha')->assertSessionMissing('status')
+                ->assertSessionHas('recuperacao_diagnostico.codigo', $code);
+            $diagnostic = session('recuperacao_diagnostico');
+            $this->assertMatchesRegularExpression('/^[0-9a-f-]{36}$/', $diagnostic['correlacao']);
+            $page = $this->get('/esqueci-senha')->assertOk()->assertSee('data-recuperacao-diagnostico', false)
+                ->assertSee('Código: '.$code)->assertSee($diagnostic['correlacao']);
+        }
+        $page->assertSee('aceito pelo servidor de e-mail');
+        $this->post('/esqueci-senha', ['username' => 'Pessoa'])->assertSessionHas('recuperacao_diagnostico.codigo', 'RATE_LIMITED');
+        $this->assertSame(1, Mail::mailer('array')->getSymfonyTransport()->messages()->count());
+    }
+
+    public function test_diagnostics_cannot_be_enabled_outside_local(): void
+    {
+        // Outside APP_ENV=testing Laravel enforces CSRF; it is not under test here.
+        $this->withoutMiddleware(ValidateCsrfToken::class);
+        config(['recuperacao.debug' => true]);
+        foreach (['production', 'testing', 'staging'] as $env) {
+            $this->app['env'] = $env;
+            $this->assertFalse(RecuperacaoSenhaController::diagnosticsEnabled());
+            $this->post('/esqueci-senha', ['username' => 'missing'])
+                ->assertSessionHas('status', RecuperacaoSenhaController::MESSAGE)
+                ->assertSessionMissing('recuperacao_diagnostico');
+            $this->withSession(['recuperacao_diagnostico' => ['sucesso' => false, 'mensagem' => 'x', 'codigo' => 'USER_NOT_FOUND', 'correlacao' => 'y']])
+                ->get('/esqueci-senha')->assertOk()->assertDontSee('data-recuperacao-diagnostico', false);
+            session()->flush();
+        }
+    }
+
+    public function test_public_responses_are_equivalent_in_production(): void
+    {
+        // Outside APP_ENV=testing Laravel enforces CSRF; it is not under test here.
+        $this->withoutMiddleware(ValidateCsrfToken::class);
+        $this->app['env'] = 'production';
+        config(['recuperacao.debug' => true, 'recuperacao.login_limit' => 1]);
+        $this->failingTransport();
+        $this->app->instance(RecuperacaoSenhaService::class, $this->serviceWithoutTransportCheck());
+        $snapshots = [];
+        // existing+mail failure, missing, existing+rate limited, ineligible
+        foreach (['Pessoa', 'missing', 'Pessoa', 'admin'] as $i => $username) {
+            if ($username === 'admin') {
+                User::create(['username' => 'admin', 'password' => 'x', 'email' => 'admin@admin.com']);
+            }
+            $response = $this->from('/esqueci-senha')->post('/esqueci-senha', ['username' => $username]);
+            $snapshots[] = [$response->getStatusCode(), $response->headers->get('Location'),
+                session('status'), array_keys(array_diff_key(session()->all(), ['_token' => 1, '_previous' => 1]))];
+            session()->flush();
+        }
+        $this->assertCount(1, array_unique(array_map('serialize', $snapshots)));
+        $this->assertSame([302, url('/esqueci-senha'), RecuperacaoSenhaController::MESSAGE], array_slice($snapshots[0], 0, 3));
     }
 }

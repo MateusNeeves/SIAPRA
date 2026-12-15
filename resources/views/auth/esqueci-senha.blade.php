@@ -3,6 +3,15 @@
 
     <x-auth-session-status class="mt-4" :status="session('status')" />
 
+    @if (\App\Http\Controllers\Auth\RecuperacaoSenhaController::diagnosticsEnabled() && is_array($diagnostico = session('recuperacao_diagnostico')))
+        <div class="mt-4 font-medium text-sm {{ $diagnostico['sucesso'] ? 'text-green-600' : 'text-red-600' }}" role="status" data-recuperacao-diagnostico>
+            <p>{{ $diagnostico['mensagem'] }}</p>
+            <p class="mt-1 text-xs text-gray-600">
+                Diagnóstico local · Código: {{ $diagnostico['codigo'] }} · Correlação: <span class="font-mono">{{ $diagnostico['correlacao'] }}</span>
+            </p>
+        </div>
+    @endif
+
     <form method="POST" action="{{ route('password.email') }}" class="mt-4">
         @csrf
 
