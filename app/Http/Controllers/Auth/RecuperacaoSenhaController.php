@@ -3,10 +3,13 @@
 namespace App\Http\Controllers\Auth;
 
 use App\Http\Controllers\Controller;
+use App\Services\CodigoRecuperacao;
 use App\Services\LimitesRecuperacao;
 use App\Services\RecuperacaoSenhaService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Illuminate\Support\Timebox;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -23,15 +26,36 @@ class RecuperacaoSenhaController extends Controller
     public function store(Request $request, RecuperacaoSenhaService $service)
     {
         $request->validate(['username' => ['required', 'string', 'max:255']]);
-        app(Timebox::class)->call(function () use ($request, $service) {
+        $correlationId = (string) Str::uuid();
+        $code = app(Timebox::class)->call(function () use ($request, $service, $correlationId) {
             $allowed = app(LimitesRecuperacao::class)->admit(
                 $request->input('username'), $request->ip());
-            if ($allowed) {
-                $service->issue($request->input('username'));
+            if (! $allowed) {
+                Log::notice('recovery.rate_limited', ['recovery_id' => $correlationId, 'code' => CodigoRecuperacao::RATE_LIMITED->value]);
+
+                return CodigoRecuperacao::RATE_LIMITED;
             }
+
+            return $service->issue($request->input('username'), $correlationId);
         }, max(0, config('recuperacao.floor_ms')) * 1000);
 
-        return back()->with('status', self::MESSAGE);
+        // The public response is identical for every outcome (anti-enumeration).
+        if (! self::diagnosticsEnabled()) {
+            return back()->with('status', self::MESSAGE);
+        }
+
+        return back()->withInput($request->only('username'))->with('recuperacao_diagnostico', [
+            'sucesso' => $code->sucesso(),
+            'mensagem' => $code->mensagemLocal(),
+            'codigo' => $code->value,
+            'correlacao' => $correlationId,
+        ]);
+    }
+
+    /** Detailed feedback only on a local environment with RECUPERACAO_DEBUG=true. */
+    public static function diagnosticsEnabled(): bool
+    {
+        return app()->environment('local') && config('recuperacao.debug') === true;
     }
 
     public function edit(Request $request, RecuperacaoSenhaService $service)

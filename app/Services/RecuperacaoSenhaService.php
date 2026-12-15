@@ -5,14 +5,19 @@ namespace App\Services;
 use App\Mail\SenhaTemporaria;
 use App\Models\Log as AuditLog;
 use App\Models\User;
+use Carbon\CarbonInterface;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Illuminate\Support\Testing\Fakes\MailFake;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 
 class RecuperacaoSenhaService
 {
@@ -60,7 +65,7 @@ class RecuperacaoSenhaService
 
     public function assertTransport(): void
     {
-        if (app()->runningUnitTests() && Mail::getFacadeRoot() instanceof MailFake) {
+        if ($this->usingFakeMailer()) {
             return;
         }
         // Reject logging, composite fallbacks and unknown custom transports.
@@ -70,52 +75,169 @@ class RecuperacaoSenhaService
         }
     }
 
-    public function issue(string $username): void
+    public function issue(string $username, ?string $correlationId = null): CodigoRecuperacao
     {
+        $context = ['recovery_id' => $correlationId ?? (string) Str::uuid()];
         $issued = null;
+        $previous = null;
+        $stage = 'transport';
+        Log::info('recovery.request.received', $context);
         try {
-            $this->assertTransport();
+            try {
+                $this->assertTransport();
+            } catch (\Throwable $e) {
+                return $this->failed(CodigoRecuperacao::TRANSPORT_UNAVAILABLE, $stage, $e, $context
+                    + ['mailer' => config('mail.default')]);
+            }
             $plain = $this->generate();
             $hash = Hash::make($plain);
-            $issued = DB::transaction(function () use ($username, $hash) {
+            $stage = 'user_lookup';
+            $outcome = DB::transaction(function () use ($username, $hash, &$stage, &$previous, &$context) {
                 $user = User::where('username', $username)->lockForUpdate()->first();
-                if (! $user || ! filter_var($user->email, FILTER_VALIDATE_EMAIL)
-                    || in_array(strtolower($user->email), config('recuperacao.blocked_emails'), true)) {
-                    return null;
+                if ($ineligible = $this->ineligibility($user)) {
+                    return $ineligible;
                 }
+                $context['user_id'] = $user->id;
+                Log::info('recovery.user.resolved', $context + ['email' => $this->maskEmail($user->email)]);
+                $previous = ['hash' => $user->temp_password, 'expires' => $user->temp_password_expires_at];
+                $stage = 'persist';
                 $user->temp_password = $hash;
                 $user->temp_password_expires_at = now()->addMinutes(max(1, config('recuperacao.minutes')));
                 $user->save();
+                $stage = 'audit';
                 $this->audit($user, 'Recuperação emitida');
 
                 return $user;
             });
-            if ($issued) {
-                Mail::to($issued->email)->send(new SenhaTemporaria($plain, $issued->temp_password_expires_at));
+            if ($outcome instanceof CodigoRecuperacao) {
+                Log::info('recovery.user.ineligible', $context + ['code' => $outcome->value]);
+
+                return $outcome;
             }
+            $issued = $outcome;
+            Log::info('recovery.temporary_password.persisted', $context
+                + ['expires_at' => $issued->temp_password_expires_at->toIso8601String()]);
+            Log::info('recovery.audit.recorded', $context);
+            $stage = 'mail';
+            $sent = Mail::to($issued->email)->send(new SenhaTemporaria($plain, $issued->temp_password_expires_at));
+            if ($sent === null && ! $this->usingFakeMailer()) {
+                // Laravel returns null when the message was not handed to the transport.
+                throw new \RuntimeException('Mensagem não aceita pelo transporte.');
+            }
+            Log::info('recovery.mail.accepted', $context + [
+                'mailer' => config('mail.default'),
+                'message_id' => $sent?->getMessageId(),
+            ]);
+
+            return CodigoRecuperacao::MAIL_ACCEPTED;
         } catch (\Throwable $e) {
+            $code = match ($stage) {
+                'user_lookup', 'persist' => CodigoRecuperacao::PERSISTENCE_FAILED,
+                'audit' => CodigoRecuperacao::AUDIT_FAILED,
+                'mail' => CodigoRecuperacao::MAIL_FAILED,
+                default => CodigoRecuperacao::INTERNAL_ERROR,
+            };
+            // Persistence and audit run in one transaction: on failure nothing was stored.
+            // Only a committed but unsent credential needs compensation.
             if ($issued) {
                 try {
-                    $this->compensate($issued->id, $issued->temp_password);
-                } catch (\Throwable $ignored) {
-                    logger()->error('Falha na compensação de recuperação.');
+                    $this->compensate($issued->id, $issued->temp_password, $previous['hash'] ?? null, $previous['expires'] ?? null);
+                    Log::warning('recovery.compensated', $context);
+                } catch (\Throwable $compensation) {
+                    Log::error('recovery.compensation_failed', $context + $this->describe($compensation));
                 }
             }
-            // Never report exception messages, SQL bindings or mailable content.
-            logger()->warning('Recuperação indisponível; verificar banco e transporte de e-mail.');
+
+            return $this->failed($code, $stage, $e, $context);
         }
     }
 
-    public function compensate(int $id, string $hash): void
+    /** Eligibility rules, unchanged; only the reason is now distinguished. */
+    private function ineligibility(?User $user): ?CodigoRecuperacao
     {
-        DB::transaction(function () use ($id, $hash) {
+        return match (true) {
+            ! $user => CodigoRecuperacao::USER_NOT_FOUND,
+            $user->email === null || trim($user->email) === '' => CodigoRecuperacao::EMAIL_NOT_CONFIGURED,
+            ! filter_var($user->email, FILTER_VALIDATE_EMAIL) => CodigoRecuperacao::INVALID_EMAIL,
+            in_array(strtolower($user->email), config('recuperacao.blocked_emails'), true) => CodigoRecuperacao::EMAIL_BLOCKED,
+            default => null,
+        };
+    }
+
+    private function failed(CodigoRecuperacao $code, string $stage, \Throwable $e, array $context): CodigoRecuperacao
+    {
+        $level = $code === CodigoRecuperacao::TRANSPORT_UNAVAILABLE ? 'warning' : 'error';
+        Log::log($level, 'recovery.failed', $context + ['code' => $code->value, 'stage' => $stage] + $this->describe($e));
+
+        return $code;
+    }
+
+    /**
+     * Sanitized exception details. Messages are never logged: they may carry SQL
+     * bindings (password hashes), recipient addresses or SMTP credentials.
+     */
+    private function describe(\Throwable $e): array
+    {
+        $details = ['exception_class' => $e::class];
+        if ($e instanceof QueryException) {
+            $details['sqlstate'] = (string) $e->getCode();
+        } elseif ($e instanceof TransportExceptionInterface && is_int($e->getCode()) && $e->getCode() !== 0) {
+            $details['transport_code'] = $e->getCode();
+        }
+        if ($e->getPrevious()) {
+            $details['previous_exception_class'] = $e->getPrevious()::class;
+        }
+
+        return $details;
+    }
+
+    private function maskEmail(string $email): string
+    {
+        [$local, $domain] = explode('@', $email, 2) + [1 => ''];
+
+        return mb_substr($local, 0, 1).'***@'.$domain;
+    }
+
+    private function usingFakeMailer(): bool
+    {
+        return app()->runningUnitTests() && Mail::getFacadeRoot() instanceof MailFake;
+    }
+
+    /**
+     * Undo an emission whose e-mail was not accepted. A previous recovery that was
+     * still valid is restored, unless it was itself never sent (concurrent failures).
+     */
+    public function compensate(int $id, string $hash, ?string $previousHash = null, ?CarbonInterface $previousExpires = null): void
+    {
+        DB::transaction(function () use ($id, $hash, $previousHash, $previousExpires) {
             $user = User::whereKey($id)->lockForUpdate()->first();
+            $this->markUnsent($hash);
             if ($user && hash_equals($hash, $user->temp_password ?? '')) {
-                $this->clear($user);
+                $restore = $previousHash && $previousExpires?->isFuture() && $this->wasSent($previousHash);
+                $user->temp_password = $restore ? $previousHash : null;
+                $user->temp_password_expires_at = $restore ? $previousExpires : null;
                 $user->save();
                 $this->audit($user, 'Recuperação: falha de envio');
             }
         });
+    }
+
+    private function markUnsent(string $hash): void
+    {
+        try {
+            Cache::put('recovery:unsent:'.hash('sha256', $hash), true, now()->addMinutes(max(1, config('recuperacao.minutes'))));
+        } catch (\Throwable $e) {
+            // wasSent() fails closed when the cache is unavailable.
+        }
+    }
+
+    private function wasSent(string $hash): bool
+    {
+        try {
+            return ! Cache::has('recovery:unsent:'.hash('sha256', $hash));
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     public function authenticate(Request $request): bool
